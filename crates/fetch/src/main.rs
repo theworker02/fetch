@@ -34,6 +34,9 @@ enum Command {
         output: Option<PathBuf>,
         #[arg(short = 's', long, default_value_t = 4, value_parser = parse_splits)]
         splits: usize,
+        /// Minimum range size before parallel splitting (aria2: -k). Supports K, M, and G.
+        #[arg(short = 'k', long = "min-split-size", default_value = "20M", value_parser = parse_size)]
+        min_split_size: u64,
         /// Maximum concurrent requests to one server (aria2: -x).
         #[arg(short = 'x', long = "max-connection-per-server", default_value_t = 1, value_parser = parse_splits)]
         max_connections_per_server: usize,
@@ -88,6 +91,9 @@ enum Command {
         output: PathBuf,
         #[arg(short = 's', long, default_value_t = 4)]
         splits: usize,
+        /// Minimum range size before parallel splitting (aria2: -k). Supports K, M, and G.
+        #[arg(short = 'k', long = "min-split-size", default_value = "20M", value_parser = parse_size)]
+        min_split_size: u64,
         /// Maximum concurrent requests to one server (aria2: -x).
         #[arg(short = 'x', long = "max-connection-per-server", default_value_t = 1, value_parser = parse_splits)]
         max_connections_per_server: usize,
@@ -135,6 +141,37 @@ fn parse_splits(input: &str) -> Result<usize, String> {
     }
 }
 
+fn parse_size(input: &str) -> Result<u64, String> {
+    let value = input.trim();
+    let (number, multiplier) = match value.as_bytes().last().copied() {
+        Some(b'K' | b'k') => (&value[..value.len() - 1], 1024_u64),
+        Some(b'M' | b'm') => (&value[..value.len() - 1], 1024_u64 * 1024),
+        Some(b'G' | b'g') => (&value[..value.len() - 1], 1024_u64 * 1024 * 1024),
+        _ => (value, 1),
+    };
+    let parsed = number.parse::<u64>().map_err(|_| {
+        "size must be a positive integer with an optional K, M, or G suffix".to_owned()
+    })?;
+    parsed
+        .checked_mul(multiplier)
+        .filter(|size| *size > 0)
+        .ok_or_else(|| "size must be greater than zero and within u64 range".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn parses_binary_size_suffixes() {
+        assert_eq!(parse_size("1K"), Ok(1024));
+        assert_eq!(parse_size("20M"), Ok(20 * 1024 * 1024));
+        assert_eq!(parse_size("2g"), Ok(2 * 1024 * 1024 * 1024));
+        assert!(parse_size("0").is_err());
+        assert!(parse_size("1T").is_err());
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -148,6 +185,7 @@ async fn main() -> Result<()> {
             input_files,
             output,
             splits,
+            min_split_size,
             max_connections_per_server,
             sha256,
             all_proxy,
@@ -215,6 +253,7 @@ async fn main() -> Result<()> {
                         sources: job.sources,
                         output,
                         splits,
+                        min_split_size,
                         max_connections_per_server,
                         sha256: sha256.clone(),
                     })
@@ -231,6 +270,7 @@ async fn main() -> Result<()> {
             manifest,
             output,
             splits,
+            min_split_size,
             max_connections_per_server,
             http_user,
             http_password,
@@ -257,6 +297,7 @@ async fn main() -> Result<()> {
                 sources: entry.sources.clone(),
                 output,
                 splits,
+                min_split_size,
                 max_connections_per_server,
                 sha256: entry.sha256.clone(),
             })

@@ -107,6 +107,7 @@ mod tests {
                 sources: vec![url::Url::parse("https://example.test/file").unwrap()],
                 output: std::env::temp_dir().join("fetch-engine-test.bin"),
                 splits: 1,
+                min_split_size: crate::download::DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 sha256: None,
             })

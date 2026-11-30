@@ -16,6 +16,8 @@ use tokio::{
 };
 use url::Url;
 
+pub const DEFAULT_MIN_SPLIT_SIZE: u64 = 20 * 1024 * 1024;
+
 /// Network controls shared by all HTTP(S) transfers in a download.
 ///
 /// Proxy credentials belong in the proxy URI and are intentionally never
@@ -45,6 +47,8 @@ pub struct DownloadRequest {
     pub sources: Vec<Url>,
     pub output: PathBuf,
     pub splits: usize,
+    /// Minimum byte size for each scheduled range. Matches aria2's `-k` rule.
+    pub min_split_size: u64,
     /// Maximum simultaneous range requests sent to one scheme/host/port.
     pub max_connections_per_server: usize,
     pub sha256: Option<String>,
@@ -213,7 +217,7 @@ impl Downloader {
                 sources,
                 completed: Vec::new(),
             })));
-            let parts = request.splits.min(metadata.length as usize);
+            let parts = split_count(metadata.length, request.splits, request.min_split_size);
             let chunk = metadata.length.div_ceil(parts as u64);
             let connection_limits = request
                 .sources
@@ -589,6 +593,9 @@ fn validate_request(request: &DownloadRequest) -> Result<()> {
     if request.max_connections_per_server == 0 {
         bail!("max connections per server must be greater than zero");
     }
+    if request.min_split_size == 0 {
+        bail!("min split size must be greater than zero");
+    }
     for source in &request.sources {
         match source.scheme() {
             "http" | "https" | "ftp" | "ftps" | "sftp" => {}
@@ -599,6 +606,13 @@ fn validate_request(request: &DownloadRequest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn split_count(length: u64, requested: usize, min_split_size: u64) -> usize {
+    let eligible_parts = (length / min_split_size).max(1).min(requested as u64) as usize;
+    eligible_parts
+        .min(length.min(usize::MAX as u64) as usize)
+        .max(1)
 }
 
 fn server_key(source: &Url) -> String {
@@ -712,6 +726,7 @@ mod tests {
                 sources: vec![source],
                 output: PathBuf::from("file"),
                 splits: 1,
+                min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 sha256: None,
             })
@@ -723,6 +738,7 @@ mod tests {
                 sources: vec![source],
                 output: PathBuf::from("file"),
                 splits: 1,
+                min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 sha256: None,
             })
@@ -734,6 +750,7 @@ mod tests {
                 sources: vec![source],
                 output: PathBuf::from("file"),
                 splits: 1,
+                min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 sha256: None,
             })
@@ -750,11 +767,20 @@ mod tests {
                 sources: vec![source],
                 output: PathBuf::from("file"),
                 splits: 1,
+                min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 0,
                 sha256: None,
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn limits_splits_using_aria2_minimum_range_rule() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(split_count(20 * MIB, 4, 10 * MIB), 2);
+        assert_eq!(split_count(20 * MIB, 4, 15 * MIB), 1);
+        assert_eq!(split_count(100 * MIB, 3, 20 * MIB), 3);
     }
 
     #[test]
@@ -954,6 +980,7 @@ mod tests {
                 sources: vec![Url::parse(&format!("http://{address}/file")).unwrap()],
                 output: output.clone(),
                 splits: 2,
+                min_split_size: 1,
                 max_connections_per_server: 2,
                 sha256: None,
             })
@@ -1009,6 +1036,7 @@ mod tests {
                 sources: vec![Url::parse("http://origin.invalid/file").unwrap()],
                 output: output.clone(),
                 splits: 1,
+                min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 sha256: None,
             })

@@ -1,7 +1,7 @@
 use crate::{
     VERSION,
     config::FetchConfig,
-    download::{DownloadRequest, Downloader},
+    download::{DEFAULT_MIN_SPLIT_SIZE, DownloadRequest, Downloader},
     torrent,
 };
 use axum::{
@@ -480,6 +480,7 @@ async fn download_with_retry(
                 sources: sources.clone(),
                 output: output.clone(),
                 splits,
+                min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 sha256: None,
             })
