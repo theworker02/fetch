@@ -53,6 +53,8 @@ pub struct DownloadRequest {
     pub max_connections_per_server: usize,
     /// Replace an existing completed destination and discard stale partial state.
     pub allow_overwrite: bool,
+    /// Choose `name.N.ext` instead of failing when a completed destination exists.
+    pub auto_file_renaming: bool,
     pub sha256: Option<String>,
 }
 
@@ -183,7 +185,7 @@ impl Downloader {
         })
     }
 
-    pub async fn download(&self, request: DownloadRequest) -> Result<DownloadResult> {
+    pub async fn download(&self, mut request: DownloadRequest) -> Result<DownloadResult> {
         if request.sources.is_empty() {
             bail!("at least one source is required");
         }
@@ -195,6 +197,11 @@ impl Downloader {
         fs::create_dir_all(parent)
             .await
             .context("creating destination directory")?;
+        request.output = resolve_output_path(
+            &request.output,
+            request.allow_overwrite,
+            request.auto_file_renaming,
+        )?;
         let staging = request.output.with_extension("fetch.part");
         let resume_path = request.output.with_extension("fetch.resume.json");
         prepare_output(
@@ -372,6 +379,42 @@ async fn prepare_output(
         }
     }
     Ok(())
+}
+
+fn resolve_output_path(
+    requested: &Path,
+    allow_overwrite: bool,
+    auto_file_renaming: bool,
+) -> Result<PathBuf> {
+    if !requested.exists() || allow_overwrite {
+        return Ok(requested.to_owned());
+    }
+    if !auto_file_renaming {
+        bail!(
+            "destination already exists: {} (pass --allow-overwrite or --auto-file-renaming)",
+            requested.display()
+        );
+    }
+    let parent = requested.parent().unwrap_or_else(|| Path::new("."));
+    let stem = requested
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .context("destination filename is not valid UTF-8")?;
+    let extension = requested.extension().and_then(|value| value.to_str());
+    for suffix in 1..=9999 {
+        let name = match extension {
+            Some(extension) if !extension.is_empty() => format!("{stem}.{suffix}.{extension}"),
+            _ => format!("{stem}.{suffix}"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "could not find a free filename after 9999 attempts for {}",
+        requested.display()
+    )
 }
 
 fn basic_authorization_value(user: &str, password: &str) -> Result<reqwest::header::HeaderValue> {
@@ -770,6 +813,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                auto_file_renaming: false,
                 sha256: None,
             })
             .is_ok()
@@ -783,6 +827,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                auto_file_renaming: false,
                 sha256: None,
             })
             .is_ok()
@@ -796,6 +841,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                auto_file_renaming: false,
                 sha256: None,
             })
             .is_err()
@@ -814,6 +860,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 0,
                 allow_overwrite: false,
+                auto_file_renaming: false,
                 sha256: None,
             })
             .is_err()
@@ -970,6 +1017,20 @@ mod tests {
     }
 
     #[test]
+    fn auto_file_renaming_preserves_extension_and_existing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("archive.iso");
+        std::fs::write(&output, b"existing").unwrap();
+        std::fs::write(directory.path().join("archive.1.iso"), b"existing").unwrap();
+        assert_eq!(
+            resolve_output_path(&output, false, true).unwrap(),
+            directory.path().join("archive.2.iso")
+        );
+        assert!(resolve_output_path(&output, false, false).is_err());
+        assert_eq!(resolve_output_path(&output, true, true).unwrap(), output);
+    }
+
+    #[test]
     fn matches_no_proxy_hosts_without_overmatching() {
         let url = Url::parse("https://packages.example.test/archive").unwrap();
         assert!(bypasses_proxy(&url, &["example.test".into()]));
@@ -1050,6 +1111,7 @@ mod tests {
                 min_split_size: 1,
                 max_connections_per_server: 2,
                 allow_overwrite: false,
+                auto_file_renaming: false,
                 sha256: None,
             })
             .await
@@ -1107,6 +1169,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                auto_file_renaming: false,
                 sha256: None,
             })
             .await

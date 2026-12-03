@@ -75,6 +75,9 @@ Fetch refuses to replace an existing completed destination by default. Pass
 stale `.part` and resume checkpoint for that destination and restarts the
 transfer before replacing the completed file after verification.
 
+Alternatively, `--auto-file-renaming` preserves the completed target and
+chooses a free sibling such as `file.1.iso`, up to `file.9999.iso`.
+
 ## Input files
 
 `fetch get --input-file uri.txt` accepts aria2-style job blocks. Each

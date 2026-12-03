@@ -43,6 +43,9 @@ enum Command {
         /// Replace an existing completed destination and restart from scratch.
         #[arg(long = "allow-overwrite")]
         allow_overwrite: bool,
+        /// Select a numbered sibling filename when the destination already exists.
+        #[arg(long = "auto-file-renaming")]
+        auto_file_renaming: bool,
         /// Expected SHA-256 digest, in lowercase or uppercase hex.
         #[arg(long)]
         sha256: Option<String>,
@@ -103,6 +106,9 @@ enum Command {
         /// Replace an existing completed destination and restart from scratch.
         #[arg(long = "allow-overwrite")]
         allow_overwrite: bool,
+        /// Select a numbered sibling filename when the destination already exists.
+        #[arg(long = "auto-file-renaming")]
+        auto_file_renaming: bool,
         /// HTTP Basic username. Requires --http-passwd.
         #[arg(long = "http-user")]
         http_user: Option<String>,
@@ -194,6 +200,7 @@ async fn main() -> Result<()> {
             min_split_size,
             max_connections_per_server,
             allow_overwrite,
+            auto_file_renaming,
             sha256,
             all_proxy,
             http_proxy,
@@ -263,6 +270,7 @@ async fn main() -> Result<()> {
                         min_split_size,
                         max_connections_per_server,
                         allow_overwrite,
+                        auto_file_renaming,
                         sha256: sha256.clone(),
                     })
                     .await?;
@@ -281,6 +289,7 @@ async fn main() -> Result<()> {
             min_split_size,
             max_connections_per_server,
             allow_overwrite,
+            auto_file_renaming,
             http_user,
             http_password,
             cookie_file,
@@ -309,6 +318,7 @@ async fn main() -> Result<()> {
                 min_split_size,
                 max_connections_per_server,
                 allow_overwrite,
+                auto_file_renaming,
                 sha256: entry.sha256.clone(),
             })
             .await?;
