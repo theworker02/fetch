@@ -109,6 +109,7 @@ mod tests {
                 splits: 1,
                 min_split_size: crate::download::DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                allow_overwrite: false,
                 sha256: None,
             })
             .await;

@@ -68,6 +68,13 @@ credentials, so configuration files containing them must be protected. Fetch
 does not inherit ambient proxy variables unless its explicit CLI environment
 bindings are used.
 
+## File safety
+
+Fetch refuses to replace an existing completed destination by default. Pass
+`--allow-overwrite` only when replacement is intended; it discards Fetch's
+stale `.part` and resume checkpoint for that destination and restarts the
+transfer before replacing the completed file after verification.
+
 ## Input files
 
 `fetch get --input-file uri.txt` accepts aria2-style job blocks. Each

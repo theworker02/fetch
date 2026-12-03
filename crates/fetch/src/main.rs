@@ -40,6 +40,9 @@ enum Command {
         /// Maximum concurrent requests to one server (aria2: -x).
         #[arg(short = 'x', long = "max-connection-per-server", default_value_t = 1, value_parser = parse_splits)]
         max_connections_per_server: usize,
+        /// Replace an existing completed destination and restart from scratch.
+        #[arg(long = "allow-overwrite")]
+        allow_overwrite: bool,
         /// Expected SHA-256 digest, in lowercase or uppercase hex.
         #[arg(long)]
         sha256: Option<String>,
@@ -97,6 +100,9 @@ enum Command {
         /// Maximum concurrent requests to one server (aria2: -x).
         #[arg(short = 'x', long = "max-connection-per-server", default_value_t = 1, value_parser = parse_splits)]
         max_connections_per_server: usize,
+        /// Replace an existing completed destination and restart from scratch.
+        #[arg(long = "allow-overwrite")]
+        allow_overwrite: bool,
         /// HTTP Basic username. Requires --http-passwd.
         #[arg(long = "http-user")]
         http_user: Option<String>,
@@ -187,6 +193,7 @@ async fn main() -> Result<()> {
             splits,
             min_split_size,
             max_connections_per_server,
+            allow_overwrite,
             sha256,
             all_proxy,
             http_proxy,
@@ -255,6 +262,7 @@ async fn main() -> Result<()> {
                         splits,
                         min_split_size,
                         max_connections_per_server,
+                        allow_overwrite,
                         sha256: sha256.clone(),
                     })
                     .await?;
@@ -272,6 +280,7 @@ async fn main() -> Result<()> {
             splits,
             min_split_size,
             max_connections_per_server,
+            allow_overwrite,
             http_user,
             http_password,
             cookie_file,
@@ -299,6 +308,7 @@ async fn main() -> Result<()> {
                 splits,
                 min_split_size,
                 max_connections_per_server,
+                allow_overwrite,
                 sha256: entry.sha256.clone(),
             })
             .await?;

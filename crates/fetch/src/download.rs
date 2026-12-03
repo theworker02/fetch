@@ -51,6 +51,8 @@ pub struct DownloadRequest {
     pub min_split_size: u64,
     /// Maximum simultaneous range requests sent to one scheme/host/port.
     pub max_connections_per_server: usize,
+    /// Replace an existing completed destination and discard stale partial state.
+    pub allow_overwrite: bool,
     pub sha256: Option<String>,
 }
 
@@ -186,7 +188,6 @@ impl Downloader {
             bail!("at least one source is required");
         }
         validate_request(&request)?;
-        let metadata = self.probe(&request.sources[0]).await?;
         let parent = request
             .output
             .parent()
@@ -196,6 +197,14 @@ impl Downloader {
             .context("creating destination directory")?;
         let staging = request.output.with_extension("fetch.part");
         let resume_path = request.output.with_extension("fetch.resume.json");
+        prepare_output(
+            &request.output,
+            &staging,
+            &resume_path,
+            request.allow_overwrite,
+        )
+        .await?;
+        let metadata = self.probe(&request.sources[0]).await?;
         let sources = request
             .sources
             .iter()
@@ -292,6 +301,11 @@ impl Downloader {
                 bail!("SHA-256 mismatch for {}", request.output.display());
             }
         }
+        if request.allow_overwrite && request.output.exists() {
+            fs::remove_file(&request.output)
+                .await
+                .context("removing existing destination before finalizing")?;
+        }
         fs::rename(&staging, &request.output)
             .await
             .context("finalizing completed download")?;
@@ -331,6 +345,33 @@ impl Downloader {
             .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"bytes"));
         Ok(RemoteMetadata { length, ranges })
     }
+}
+
+async fn prepare_output(
+    output: &Path,
+    staging: &Path,
+    resume: &Path,
+    allow_overwrite: bool,
+) -> Result<()> {
+    if output.exists() && !allow_overwrite {
+        bail!(
+            "destination already exists: {} (pass --allow-overwrite to replace it)",
+            output.display()
+        );
+    }
+    if allow_overwrite {
+        if staging.exists() {
+            fs::remove_file(staging)
+                .await
+                .context("removing stale partial download")?;
+        }
+        if resume.exists() {
+            fs::remove_file(resume)
+                .await
+                .context("removing stale resume metadata")?;
+        }
+    }
+    Ok(())
 }
 
 fn basic_authorization_value(user: &str, password: &str) -> Result<reqwest::header::HeaderValue> {
@@ -728,6 +769,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                allow_overwrite: false,
                 sha256: None,
             })
             .is_ok()
@@ -740,6 +782,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                allow_overwrite: false,
                 sha256: None,
             })
             .is_ok()
@@ -752,6 +795,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                allow_overwrite: false,
                 sha256: None,
             })
             .is_err()
@@ -769,6 +813,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 0,
+                allow_overwrite: false,
                 sha256: None,
             })
             .is_err()
@@ -902,6 +947,28 @@ mod tests {
         assert_eq!(restored.completed, vec![ByteRange { start: 0, end: 7 }]);
     }
 
+    #[tokio::test]
+    async fn overwrite_policy_protects_completed_targets_and_clears_stale_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("file.bin");
+        let staging = output.with_extension("fetch.part");
+        let resume = output.with_extension("fetch.resume.json");
+        fs::write(&output, b"completed").await.unwrap();
+        fs::write(&staging, b"partial").await.unwrap();
+        fs::write(&resume, b"resume").await.unwrap();
+        assert!(
+            prepare_output(&output, &staging, &resume, false)
+                .await
+                .is_err()
+        );
+        prepare_output(&output, &staging, &resume, true)
+            .await
+            .unwrap();
+        assert!(output.exists());
+        assert!(!staging.exists());
+        assert!(!resume.exists());
+    }
+
     #[test]
     fn matches_no_proxy_hosts_without_overmatching() {
         let url = Url::parse("https://packages.example.test/archive").unwrap();
@@ -982,6 +1049,7 @@ mod tests {
                 splits: 2,
                 min_split_size: 1,
                 max_connections_per_server: 2,
+                allow_overwrite: false,
                 sha256: None,
             })
             .await
@@ -1038,6 +1106,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                allow_overwrite: false,
                 sha256: None,
             })
             .await

@@ -16,6 +16,7 @@ absent rather than silently ignored.
 | `connect-timeout` | Fetch extension | CLI or `fetch.conf` HTTP(S) TCP/TLS connection-establishment deadline in seconds |
 | `max-connection-per-server` (`-x`) | Supported | CLI HTTP(S)/FTP(S)/SFTP and Metalink per-authority concurrent range-request cap |
 | `min-split-size` (`-k`) | Supported | CLI HTTP(S)/FTP(S)/SFTP and Metalink range splitter; K/M/G suffixes and aria2's 2× threshold |
+| `allow-overwrite` | Supported | CLI replacement of an existing completed target; stale partial/resume state is discarded explicitly |
 | RPC `token:` authentication | Supported | `FETCH_RPC_SECRET` or `--rpc-secret` |
 | `--input-file` job blocks | Partially supported | multi-URI mirror job lines plus indented relative `out=FILE`; other per-download options fail explicitly |
 | `load-cookies` | Supported | explicit Netscape-format cookie file loading for CLI HTTP(S) and Metalink transfers |

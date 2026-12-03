@@ -482,6 +482,7 @@ async fn download_with_retry(
                 splits,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                allow_overwrite: false,
                 sha256: None,
             })
             .await
