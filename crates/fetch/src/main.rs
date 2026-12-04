@@ -55,6 +55,9 @@ enum Command {
         /// Maximum concurrent requests to one server (aria2: -x).
         #[arg(short = 'x', long = "max-connection-per-server", default_value_t = 1, value_parser = parse_splits)]
         max_connections_per_server: usize,
+        /// HTTP(S) bandwidth cap per download in bytes/sec; 0 means unlimited (K/M/G suffixes).
+        #[arg(long = "max-download-limit", default_value = "0", value_parser = parse_rate)]
+        max_download_limit: u64,
         /// Replace an existing completed destination and restart from scratch.
         #[arg(long = "allow-overwrite")]
         allow_overwrite: bool,
@@ -124,6 +127,9 @@ enum Command {
         /// Maximum concurrent requests to one server (aria2: -x).
         #[arg(short = 'x', long = "max-connection-per-server", default_value_t = 1, value_parser = parse_splits)]
         max_connections_per_server: usize,
+        /// HTTP(S) bandwidth cap per Metalink download in bytes/sec; 0 means unlimited.
+        #[arg(long = "max-download-limit", default_value = "0", value_parser = parse_rate)]
+        max_download_limit: u64,
         /// Replace an existing completed destination and restart from scratch.
         #[arg(long = "allow-overwrite")]
         allow_overwrite: bool,
@@ -194,9 +200,17 @@ fn parse_size(input: &str) -> Result<u64, String> {
         .ok_or_else(|| "size must be greater than zero and within u64 range".to_owned())
 }
 
+fn parse_rate(input: &str) -> Result<u64, String> {
+    if input.trim() == "0" {
+        Ok(0)
+    } else {
+        parse_size(input)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_size;
+    use super::{parse_rate, parse_size};
 
     #[test]
     fn parses_binary_size_suffixes() {
@@ -205,6 +219,8 @@ mod tests {
         assert_eq!(parse_size("2g"), Ok(2 * 1024 * 1024 * 1024));
         assert!(parse_size("0").is_err());
         assert!(parse_size("1T").is_err());
+        assert_eq!(parse_rate("0"), Ok(0));
+        assert_eq!(parse_rate("256K"), Ok(256 * 1024));
     }
 }
 
@@ -223,6 +239,7 @@ async fn main() -> Result<()> {
             splits,
             min_split_size,
             max_connections_per_server,
+            max_download_limit,
             allow_overwrite,
             conditional_get,
             auto_file_renaming,
@@ -295,6 +312,7 @@ async fn main() -> Result<()> {
                         splits,
                         min_split_size,
                         max_connections_per_server,
+                        max_download_limit: (max_download_limit > 0).then_some(max_download_limit),
                         allow_overwrite,
                         conditional_get,
                         auto_file_renaming,
@@ -316,6 +334,7 @@ async fn main() -> Result<()> {
             splits,
             min_split_size,
             max_connections_per_server,
+            max_download_limit,
             allow_overwrite,
             auto_file_renaming,
             file_allocation,
@@ -346,6 +365,7 @@ async fn main() -> Result<()> {
                 splits,
                 min_split_size,
                 max_connections_per_server,
+                max_download_limit: (max_download_limit > 0).then_some(max_download_limit),
                 allow_overwrite,
                 conditional_get: false,
                 auto_file_renaming,

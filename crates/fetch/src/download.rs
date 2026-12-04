@@ -57,6 +57,8 @@ pub struct DownloadRequest {
     pub min_split_size: u64,
     /// Maximum simultaneous range requests sent to one scheme/host/port.
     pub max_connections_per_server: usize,
+    /// Aggregate maximum transfer rate for this download, in bytes per second.
+    pub max_download_limit: Option<u64>,
     /// Replace an existing completed destination and discard stale partial state.
     pub allow_overwrite: bool,
     /// Use If-Modified-Since when the destination already exists and keep it on 304.
@@ -262,6 +264,7 @@ impl Downloader {
             configure_staging_file(&file, length, request.file_allocation).await?;
         }
         let file = Arc::new(Mutex::new(file));
+        let rate_limit = request.max_download_limit.map(DownloadRateLimiter::new);
 
         if metadata.ranges && request.splits > 1 && metadata.length.is_some_and(|length| length > 0)
         {
@@ -306,6 +309,7 @@ impl Downloader {
                 let file = file.clone();
                 let state = state.clone();
                 let resume_path = resume_path.clone();
+                let rate_limit = rate_limit.clone();
                 work.spawn(async move {
                     copy_range(
                         client,
@@ -316,6 +320,7 @@ impl Downloader {
                         connection_limit,
                         cookies,
                         netrc,
+                        rate_limit,
                     )
                     .await?;
                     record_completed(state, resume_path, range).await
@@ -332,6 +337,7 @@ impl Downloader {
                 file.clone(),
                 self.cookies.clone(),
                 self.netrc.clone(),
+                rate_limit,
             )
             .await?;
         }
@@ -750,9 +756,16 @@ fn validate_request(request: &DownloadRequest) -> Result<()> {
     if request.min_split_size == 0 {
         bail!("min split size must be greater than zero");
     }
+    if request.max_download_limit == Some(0) {
+        bail!("max download limit must be greater than zero when specified");
+    }
     for source in &request.sources {
         match source.scheme() {
-            "http" | "https" | "ftp" | "ftps" | "sftp" => {}
+            "http" | "https" => {}
+            "ftp" | "ftps" | "sftp" if request.max_download_limit.is_none() => {}
+            "ftp" | "ftps" | "sftp" => {
+                bail!("--max-download-limit currently supports HTTP(S) transfers only");
+            }
             other => bail!("unsupported transport: {other}"),
         }
         if source.host_str().is_none() {
@@ -791,6 +804,7 @@ async fn copy_range(
     connection_limit: Arc<tokio::sync::Semaphore>,
     cookies: Arc<Vec<StoredCookie>>,
     netrc: Arc<Vec<NetrcEntry>>,
+    rate_limit: Option<Arc<DownloadRateLimiter>>,
 ) -> Result<()> {
     let _permit = connection_limit
         .acquire_owned()
@@ -806,6 +820,9 @@ async fn copy_range(
                 body.len()
             );
         }
+        if let Some(limit) = &rate_limit {
+            limit.reserve(body.len() as u64).await;
+        }
         let mut output = file.lock().await;
         output.seek(SeekFrom::Start(start)).await?;
         output.write_all(&body).await?;
@@ -819,14 +836,28 @@ async fn copy_range(
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         bail!("source ignored byte range request");
     }
-    let body = response.bytes().await?;
     let expected = end - start + 1;
-    if body.len() as u64 != expected {
-        bail!("range returned {} bytes; expected {expected}", body.len());
+    let mut stream = response.bytes_stream();
+    let mut offset = start;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if offset - start + chunk.len() as u64 > expected {
+            bail!("range returned more than {expected} bytes");
+        }
+        if let Some(limit) = &rate_limit {
+            limit.reserve(chunk.len() as u64).await;
+        }
+        let mut output = file.lock().await;
+        output.seek(SeekFrom::Start(offset)).await?;
+        output.write_all(&chunk).await?;
+        offset += chunk.len() as u64;
     }
-    let mut output = file.lock().await;
-    output.seek(SeekFrom::Start(start)).await?;
-    output.write_all(&body).await?;
+    if offset - start != expected {
+        bail!(
+            "range returned {} bytes; expected {expected}",
+            offset - start
+        );
+    }
     Ok(())
 }
 
@@ -836,9 +867,13 @@ async fn copy_stream(
     file: Arc<Mutex<File>>,
     cookies: Arc<Vec<StoredCookie>>,
     netrc: Arc<Vec<NetrcEntry>>,
+    rate_limit: Option<Arc<DownloadRateLimiter>>,
 ) -> Result<()> {
     if matches!(source.scheme(), "ftp" | "ftps" | "sftp") {
         let body = transport::get(source).await?;
+        if let Some(limit) = &rate_limit {
+            limit.reserve(body.len() as u64).await;
+        }
         let mut output = file.lock().await;
         output.seek(SeekFrom::Start(0)).await?;
         output.write_all(&body).await?;
@@ -852,9 +887,45 @@ async fn copy_stream(
     let mut output = file.lock().await;
     output.seek(SeekFrom::Start(0)).await?;
     while let Some(chunk) = stream.next().await {
-        output.write_all(&chunk?).await?;
+        let chunk = chunk?;
+        if let Some(limit) = &rate_limit {
+            limit.reserve(chunk.len() as u64).await;
+        }
+        output.write_all(&chunk).await?;
     }
     Ok(())
+}
+
+struct DownloadRateLimiter {
+    bytes_per_second: u64,
+    next_available: Mutex<tokio::time::Instant>,
+}
+
+impl DownloadRateLimiter {
+    fn new(bytes_per_second: u64) -> Arc<Self> {
+        Arc::new(Self {
+            bytes_per_second,
+            next_available: Mutex::new(tokio::time::Instant::now()),
+        })
+    }
+
+    async fn reserve(&self, bytes: u64) {
+        let now = tokio::time::Instant::now();
+        let wait_until = {
+            let mut next = self.next_available.lock().await;
+            let scheduled = (*next).max(now);
+            *next = scheduled + reservation_duration(bytes, self.bytes_per_second);
+            scheduled
+        };
+        tokio::time::sleep_until(wait_until).await;
+    }
+}
+
+fn reservation_duration(bytes: u64, bytes_per_second: u64) -> std::time::Duration {
+    let nanos = (u128::from(bytes) * 1_000_000_000)
+        .div_ceil(u128::from(bytes_per_second))
+        .min(u128::from(u64::MAX)) as u64;
+    std::time::Duration::from_nanos(nanos)
 }
 
 async fn digest_file(path: &std::path::Path) -> Result<(u64, String)> {
@@ -883,6 +954,18 @@ mod tests {
         let date = conditional_date(modified);
         assert_eq!(httpdate::parse_http_date(&date).unwrap(), modified);
     }
+
+    #[test]
+    fn calculates_rate_limit_reservation_duration() {
+        assert_eq!(
+            reservation_duration(1024, 1024),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            reservation_duration(512, 1024),
+            std::time::Duration::from_millis(500)
+        );
+    }
     #[test]
     fn rejects_unknown_transports() {
         let source = Url::parse("ftp://example.test/file").unwrap();
@@ -893,6 +976,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                max_download_limit: None,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -909,6 +993,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                max_download_limit: None,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -925,6 +1010,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                max_download_limit: None,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -946,6 +1032,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 0,
+                max_download_limit: None,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -954,6 +1041,28 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn restricts_download_rate_limits_to_http_family_transfers() {
+        let mut request = DownloadRequest {
+            sources: vec![Url::parse("ftp://example.test/file").unwrap()],
+            output: PathBuf::from("file"),
+            splits: 1,
+            min_split_size: DEFAULT_MIN_SPLIT_SIZE,
+            max_connections_per_server: 1,
+            max_download_limit: Some(1024),
+            allow_overwrite: false,
+            conditional_get: false,
+            auto_file_renaming: false,
+            file_allocation: FileAllocation::Prealloc,
+            sha256: None,
+        };
+        assert!(validate_request(&request).is_err());
+        request.sources = vec![Url::parse("https://example.test/file").unwrap()];
+        assert!(validate_request(&request).is_ok());
+        request.max_download_limit = Some(0);
+        assert!(validate_request(&request).is_err());
     }
 
     #[test]
@@ -1218,6 +1327,7 @@ mod tests {
                 splits: 2,
                 min_split_size: 1,
                 max_connections_per_server: 2,
+                max_download_limit: None,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -1270,6 +1380,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                max_download_limit: None,
                 allow_overwrite: false,
                 conditional_get: true,
                 auto_file_renaming: false,
@@ -1330,6 +1441,7 @@ mod tests {
                 splits: 4,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 4,
+                max_download_limit: None,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -1390,6 +1502,7 @@ mod tests {
                 splits: 1,
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
+                max_download_limit: None,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
