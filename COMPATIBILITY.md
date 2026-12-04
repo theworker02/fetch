@@ -19,6 +19,7 @@ absent rather than silently ignored.
 | `allow-overwrite` | Supported | CLI replacement of an existing completed target; stale partial/resume state is discarded explicitly |
 | `auto-file-renaming` | Supported | CLI chooses `name.N.ext` sibling paths (1–9999) when a completed destination exists |
 | `conditional-get` | Supported subset | CLI `get` sends the existing file's modification time as `If-Modified-Since`; a server `304 Not Modified` keeps the local file and still checks an optional SHA-256 |
+| unknown-size HTTP responses | Supported subset | If HEAD omits `Content-Length` or is unsupported, Fetch streams the body sequentially; range splitting and resume require a known size |
 | `file-allocation` | Supported subset | CLI `none` avoids pre-sizing; `prealloc` calls `set_len`; OS-specific `falloc` is intentionally rejected |
 | RPC `token:` authentication | Supported | `FETCH_RPC_SECRET` or `--rpc-secret` |
 | `--input-file` job blocks | Partially supported | multi-URI mirror job lines plus indented relative `out=FILE`; other per-download options fail explicitly |

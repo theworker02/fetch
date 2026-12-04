@@ -248,24 +248,33 @@ impl Downloader {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        let resume = load_resume(&resume_path, metadata.length, &sources).await?;
+        let resume = match metadata.length {
+            Some(length) if staging.exists() => load_resume(&resume_path, length, &sources).await?,
+            Some(_) | None => None,
+        };
         let file = OpenOptions::new()
             .create(true)
             .write(true)
-            .truncate(!staging.exists())
+            .truncate(resume.is_none())
             .open(&staging)
             .await?;
-        configure_staging_file(&file, metadata.length, request.file_allocation).await?;
+        if let Some(length) = metadata.length {
+            configure_staging_file(&file, length, request.file_allocation).await?;
+        }
         let file = Arc::new(Mutex::new(file));
 
-        if metadata.ranges && request.splits > 1 && metadata.length > 0 {
+        if metadata.ranges && request.splits > 1 && metadata.length.is_some_and(|length| length > 0)
+        {
+            let length = metadata
+                .length
+                .expect("range-capable transfers have a known size");
             let state = Arc::new(Mutex::new(resume.unwrap_or(ResumeState {
-                length: metadata.length,
+                length,
                 sources,
                 completed: Vec::new(),
             })));
-            let parts = split_count(metadata.length, request.splits, request.min_split_size);
-            let chunk = metadata.length.div_ceil(parts as u64);
+            let parts = split_count(length, request.splits, request.min_split_size);
+            let chunk = length.div_ceil(parts as u64);
             let connection_limits = request
                 .sources
                 .iter()
@@ -281,7 +290,7 @@ impl Downloader {
             let mut work = tokio::task::JoinSet::new();
             for index in 0..parts {
                 let start = index as u64 * chunk;
-                let end = (start + chunk).min(metadata.length) - 1;
+                let end = (start + chunk).min(length) - 1;
                 let range = ByteRange { start, end };
                 if state.lock().await.completed.contains(&range) {
                     continue;
@@ -328,11 +337,10 @@ impl Downloader {
         }
         drop(file);
         let (bytes, digest) = digest_file(&staging).await?;
-        if bytes != metadata.length {
-            bail!(
-                "download size mismatch: expected {}, received {bytes}",
-                metadata.length
-            );
+        if let Some(expected_bytes) = metadata.length {
+            if bytes != expected_bytes {
+                bail!("download size mismatch: expected {expected_bytes}, received {bytes}");
+            }
         }
         if let Some(expected) = request.sha256.as_deref() {
             if !digest.eq_ignore_ascii_case(expected.trim()) {
@@ -360,7 +368,7 @@ impl Downloader {
     async fn probe(&self, source: &Url, existing: Option<&Path>) -> Result<Option<RemoteMetadata>> {
         if matches!(source.scheme(), "ftp" | "ftps" | "sftp") {
             return Ok(Some(RemoteMetadata {
-                length: transport::content_length(source.clone()).await?,
+                length: Some(transport::content_length(source.clone()).await?),
                 // libcurl can perform FTP REST offsets; the transfer itself
                 // checks the returned byte count before touching the output.
                 ranges: true,
@@ -384,8 +392,17 @@ impl Downloader {
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Ok(Some(RemoteMetadata {
+                length: None,
+                ranges: false,
+            }));
+        }
         let response = response.error_for_status()?;
-        let length = response.content_length().context("source did not provide Content-Length; streaming unknown-size files is not enabled yet")?;
+        let length = response.content_length();
         let ranges = response
             .headers()
             .get(reqwest::header::ACCEPT_RANGES)
@@ -722,7 +739,7 @@ async fn record_completed(
 }
 
 struct RemoteMetadata {
-    length: u64,
+    length: Option<u64>,
     ranges: bool,
 }
 
@@ -1264,6 +1281,66 @@ mod tests {
         server.await.unwrap();
         assert_eq!(result.bytes, 20);
         assert_eq!(fs::read(output).await.unwrap(), b"keep this local copy");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking, which the desktop sandbox forbids"]
+    async fn streams_chunked_http_when_head_has_no_content_length() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    let length = socket.read(&mut buffer).await.unwrap();
+                    request.extend_from_slice(&buffer[..length]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if request.starts_with(b"HEAD ") {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("chunked.bin");
+        let result = Downloader::new()
+            .download(DownloadRequest {
+                sources: vec![Url::parse(&format!("http://{address}/file")).unwrap()],
+                output: output.clone(),
+                splits: 4,
+                min_split_size: DEFAULT_MIN_SPLIT_SIZE,
+                max_connections_per_server: 4,
+                allow_overwrite: false,
+                conditional_get: false,
+                auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
+                sha256: None,
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.bytes, 6);
+        assert_eq!(fs::read(output).await.unwrap(), b"abcdef");
     }
 
     #[tokio::test]

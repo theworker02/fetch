@@ -12,6 +12,8 @@ to that source repository.
 The Rust workspace is in `crates/fetch`. It currently provides:
 
 - concurrent ranged HTTP/HTTPS downloads from multiple mirrors;
+- sequential streaming for HTTP(S) sources without a known content length, with
+  range splitting and resume checkpoints retained for known-size resources;
 - validated HTTP(S) proxy selection through `--all-proxy`, `--http-proxy`,
   `--https-proxy`, and `--no-proxy`, plus repeatable `--header` and
   `--user-agent` controls;
