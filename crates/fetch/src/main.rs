@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use fetch::{
     config::FetchConfig,
     daemon,
-    download::{DownloadRequest, Downloader, NetworkOptions},
+    download::{DownloadRequest, Downloader, FileAllocation, NetworkOptions},
     input_file, metalink, torrent,
 };
 use url::Url;
@@ -18,6 +18,21 @@ struct Cli {
     conf_path: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FileAllocationArg {
+    None,
+    Prealloc,
+}
+
+impl From<FileAllocationArg> for FileAllocation {
+    fn from(value: FileAllocationArg) -> Self {
+        match value {
+            FileAllocationArg::None => Self::None,
+            FileAllocationArg::Prealloc => Self::Prealloc,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -46,6 +61,9 @@ enum Command {
         /// Select a numbered sibling filename when the destination already exists.
         #[arg(long = "auto-file-renaming")]
         auto_file_renaming: bool,
+        /// Staging-file allocation policy; `prealloc` pre-sizes the file and `none` does not.
+        #[arg(long = "file-allocation", value_enum, default_value = "prealloc")]
+        file_allocation: FileAllocationArg,
         /// Expected SHA-256 digest, in lowercase or uppercase hex.
         #[arg(long)]
         sha256: Option<String>,
@@ -109,6 +127,9 @@ enum Command {
         /// Select a numbered sibling filename when the destination already exists.
         #[arg(long = "auto-file-renaming")]
         auto_file_renaming: bool,
+        /// Staging-file allocation policy; `prealloc` pre-sizes the file and `none` does not.
+        #[arg(long = "file-allocation", value_enum, default_value = "prealloc")]
+        file_allocation: FileAllocationArg,
         /// HTTP Basic username. Requires --http-passwd.
         #[arg(long = "http-user")]
         http_user: Option<String>,
@@ -201,6 +222,7 @@ async fn main() -> Result<()> {
             max_connections_per_server,
             allow_overwrite,
             auto_file_renaming,
+            file_allocation,
             sha256,
             all_proxy,
             http_proxy,
@@ -271,6 +293,7 @@ async fn main() -> Result<()> {
                         max_connections_per_server,
                         allow_overwrite,
                         auto_file_renaming,
+                        file_allocation: file_allocation.into(),
                         sha256: sha256.clone(),
                     })
                     .await?;
@@ -290,6 +313,7 @@ async fn main() -> Result<()> {
             max_connections_per_server,
             allow_overwrite,
             auto_file_renaming,
+            file_allocation,
             http_user,
             http_password,
             cookie_file,
@@ -319,6 +343,7 @@ async fn main() -> Result<()> {
                 max_connections_per_server,
                 allow_overwrite,
                 auto_file_renaming,
+                file_allocation: file_allocation.into(),
                 sha256: entry.sha256.clone(),
             })
             .await?;

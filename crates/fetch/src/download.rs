@@ -18,6 +18,12 @@ use url::Url;
 
 pub const DEFAULT_MIN_SPLIT_SIZE: u64 = 20 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAllocation {
+    None,
+    Prealloc,
+}
+
 /// Network controls shared by all HTTP(S) transfers in a download.
 ///
 /// Proxy credentials belong in the proxy URI and are intentionally never
@@ -55,6 +61,8 @@ pub struct DownloadRequest {
     pub allow_overwrite: bool,
     /// Choose `name.N.ext` instead of failing when a completed destination exists.
     pub auto_file_renaming: bool,
+    /// Controls whether the staging file is pre-sized before transfer.
+    pub file_allocation: FileAllocation,
     pub sha256: Option<String>,
 }
 
@@ -224,7 +232,7 @@ impl Downloader {
             .truncate(!staging.exists())
             .open(&staging)
             .await?;
-        file.set_len(metadata.length).await?;
+        configure_staging_file(&file, metadata.length, request.file_allocation).await?;
         let file = Arc::new(Mutex::new(file));
 
         if metadata.ranges && request.splits > 1 && metadata.length > 0 {
@@ -377,6 +385,19 @@ async fn prepare_output(
                 .await
                 .context("removing stale resume metadata")?;
         }
+    }
+    Ok(())
+}
+
+async fn configure_staging_file(
+    file: &File,
+    length: u64,
+    allocation: FileAllocation,
+) -> Result<()> {
+    if matches!(allocation, FileAllocation::Prealloc) {
+        file.set_len(length)
+            .await
+            .context("pre-sizing staging file")?;
     }
     Ok(())
 }
@@ -814,6 +835,7 @@ mod tests {
                 max_connections_per_server: 1,
                 allow_overwrite: false,
                 auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
                 sha256: None,
             })
             .is_ok()
@@ -828,6 +850,7 @@ mod tests {
                 max_connections_per_server: 1,
                 allow_overwrite: false,
                 auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
                 sha256: None,
             })
             .is_ok()
@@ -842,6 +865,7 @@ mod tests {
                 max_connections_per_server: 1,
                 allow_overwrite: false,
                 auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
                 sha256: None,
             })
             .is_err()
@@ -861,6 +885,7 @@ mod tests {
                 max_connections_per_server: 0,
                 allow_overwrite: false,
                 auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
                 sha256: None,
             })
             .is_err()
@@ -1030,6 +1055,25 @@ mod tests {
         assert_eq!(resolve_output_path(&output, true, true).unwrap(), output);
     }
 
+    #[tokio::test]
+    async fn allocation_mode_controls_staging_file_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let none = File::create(directory.path().join("none.part"))
+            .await
+            .unwrap();
+        configure_staging_file(&none, 32, FileAllocation::None)
+            .await
+            .unwrap();
+        assert_eq!(none.metadata().await.unwrap().len(), 0);
+        let prealloc = File::create(directory.path().join("prealloc.part"))
+            .await
+            .unwrap();
+        configure_staging_file(&prealloc, 32, FileAllocation::Prealloc)
+            .await
+            .unwrap();
+        assert_eq!(prealloc.metadata().await.unwrap().len(), 32);
+    }
+
     #[test]
     fn matches_no_proxy_hosts_without_overmatching() {
         let url = Url::parse("https://packages.example.test/archive").unwrap();
@@ -1112,6 +1156,7 @@ mod tests {
                 max_connections_per_server: 2,
                 allow_overwrite: false,
                 auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
                 sha256: None,
             })
             .await
@@ -1170,6 +1215,7 @@ mod tests {
                 max_connections_per_server: 1,
                 allow_overwrite: false,
                 auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
                 sha256: None,
             })
             .await

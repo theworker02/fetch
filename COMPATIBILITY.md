@@ -18,6 +18,7 @@ absent rather than silently ignored.
 | `min-split-size` (`-k`) | Supported | CLI HTTP(S)/FTP(S)/SFTP and Metalink range splitter; K/M/G suffixes and aria2's 2× threshold |
 | `allow-overwrite` | Supported | CLI replacement of an existing completed target; stale partial/resume state is discarded explicitly |
 | `auto-file-renaming` | Supported | CLI chooses `name.N.ext` sibling paths (1–9999) when a completed destination exists |
+| `file-allocation` | Supported subset | CLI `none` avoids pre-sizing; `prealloc` calls `set_len`; OS-specific `falloc` is intentionally rejected |
 | RPC `token:` authentication | Supported | `FETCH_RPC_SECRET` or `--rpc-secret` |
 | `--input-file` job blocks | Partially supported | multi-URI mirror job lines plus indented relative `out=FILE`; other per-download options fail explicitly |
 | `load-cookies` | Supported | explicit Netscape-format cookie file loading for CLI HTTP(S) and Metalink transfers |

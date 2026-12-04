@@ -1,7 +1,7 @@
 use crate::{
     VERSION,
     config::FetchConfig,
-    download::{DEFAULT_MIN_SPLIT_SIZE, DownloadRequest, Downloader},
+    download::{DEFAULT_MIN_SPLIT_SIZE, DownloadRequest, Downloader, FileAllocation},
     torrent,
 };
 use axum::{
@@ -484,6 +484,7 @@ async fn download_with_retry(
                 max_connections_per_server: 1,
                 allow_overwrite: false,
                 auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
                 sha256: None,
             })
             .await

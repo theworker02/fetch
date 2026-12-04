@@ -78,6 +78,10 @@ transfer before replacing the completed file after verification.
 Alternatively, `--auto-file-renaming` preserves the completed target and
 chooses a free sibling such as `file.1.iso`, up to `file.9999.iso`.
 
+`--file-allocation prealloc` (the default) pre-sizes Fetch's staging file;
+`--file-allocation none` leaves sizing to writes. The platform-specific aria2
+`falloc` mode is intentionally rejected rather than approximated.
+
 ## Input files
 
 `fetch get --input-file uri.txt` accepts aria2-style job blocks. Each
