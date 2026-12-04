@@ -316,6 +316,7 @@ impl Downloader {
                         source,
                         start,
                         end,
+                        length,
                         file,
                         connection_limit,
                         cookies,
@@ -800,6 +801,7 @@ async fn copy_range(
     source: Url,
     start: u64,
     end: u64,
+    total_length: u64,
     file: Arc<Mutex<File>>,
     connection_limit: Arc<tokio::sync::Semaphore>,
     cookies: Arc<Vec<StoredCookie>>,
@@ -835,6 +837,18 @@ async fn copy_range(
         .error_for_status()?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         bail!("source ignored byte range request");
+    }
+    let content_range = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .context("range response omitted a valid Content-Range header")?;
+    let (actual_start, actual_end, actual_total) = parse_content_range(content_range)?;
+    if actual_start != start || actual_end != end {
+        bail!("server returned byte range {actual_start}-{actual_end}; expected {start}-{end}");
+    }
+    if actual_total.is_some_and(|length| length != total_length) {
+        bail!("server's Content-Range total does not match the probed source size");
     }
     let expected = end - start + 1;
     let mut stream = response.bytes_stream();
@@ -928,6 +942,41 @@ fn reservation_duration(bytes: u64, bytes_per_second: u64) -> std::time::Duratio
     std::time::Duration::from_nanos(nanos)
 }
 
+fn parse_content_range(value: &str) -> Result<(u64, u64, Option<u64>)> {
+    let (unit, value) = value
+        .trim()
+        .split_once(' ')
+        .context("malformed Content-Range header")?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        bail!("unsupported Content-Range unit {unit}");
+    }
+    let (range, total) = value
+        .split_once('/')
+        .context("malformed Content-Range header")?;
+    let (start, end) = range
+        .split_once('-')
+        .context("malformed Content-Range byte interval")?;
+    let start = start
+        .parse::<u64>()
+        .context("invalid Content-Range start")?;
+    let end = end.parse::<u64>().context("invalid Content-Range end")?;
+    if end < start {
+        bail!("Content-Range end precedes its start");
+    }
+    let total = if total == "*" {
+        None
+    } else {
+        let total = total
+            .parse::<u64>()
+            .context("invalid Content-Range total")?;
+        if total == 0 || end >= total {
+            bail!("Content-Range interval exceeds its total length");
+        }
+        Some(total)
+    };
+    Ok((start, end, total))
+}
+
 async fn digest_file(path: &std::path::Path) -> Result<(u64, String)> {
     let mut input = File::open(path).await?;
     let mut buffer = [0_u8; 64 * 1024];
@@ -965,6 +1014,18 @@ mod tests {
             reservation_duration(512, 1024),
             std::time::Duration::from_millis(500)
         );
+    }
+
+    #[test]
+    fn parses_and_validates_content_range_intervals() {
+        assert_eq!(
+            parse_content_range("bytes 10-19/100").unwrap(),
+            (10, 19, Some(100))
+        );
+        assert_eq!(parse_content_range("Bytes 0-5/*").unwrap(), (0, 5, None));
+        assert!(parse_content_range("items 0-5/6").is_err());
+        assert!(parse_content_range("bytes 5-4/6").is_err());
+        assert!(parse_content_range("bytes 0-6/6").is_err());
     }
     #[test]
     fn rejects_unknown_transports() {
