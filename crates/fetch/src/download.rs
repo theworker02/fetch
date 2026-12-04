@@ -59,6 +59,8 @@ pub struct DownloadRequest {
     pub max_connections_per_server: usize,
     /// Replace an existing completed destination and discard stale partial state.
     pub allow_overwrite: bool,
+    /// Use If-Modified-Since when the destination already exists and keep it on 304.
+    pub conditional_get: bool,
     /// Choose `name.N.ext` instead of failing when a completed destination exists.
     pub auto_file_renaming: bool,
     /// Controls whether the staging file is pre-sized before transfer.
@@ -207,7 +209,7 @@ impl Downloader {
             .context("creating destination directory")?;
         request.output = resolve_output_path(
             &request.output,
-            request.allow_overwrite,
+            request.allow_overwrite || request.conditional_get,
             request.auto_file_renaming,
         )?;
         let staging = request.output.with_extension("fetch.part");
@@ -216,10 +218,31 @@ impl Downloader {
             &request.output,
             &staging,
             &resume_path,
-            request.allow_overwrite,
+            request.allow_overwrite || request.conditional_get,
         )
         .await?;
-        let metadata = self.probe(&request.sources[0]).await?;
+        let metadata = match self
+            .probe(
+                &request.sources[0],
+                request.conditional_get.then_some(request.output.as_path()),
+            )
+            .await?
+        {
+            Some(metadata) => metadata,
+            None => {
+                let (bytes, sha256) = digest_file(&request.output).await?;
+                if let Some(expected) = request.sha256.as_deref() {
+                    if !sha256.eq_ignore_ascii_case(expected.trim()) {
+                        bail!("SHA-256 mismatch for {}", request.output.display());
+                    }
+                }
+                return Ok(DownloadResult {
+                    path: request.output,
+                    bytes,
+                    sha256,
+                });
+            }
+        };
         let sources = request
             .sources
             .iter()
@@ -316,7 +339,7 @@ impl Downloader {
                 bail!("SHA-256 mismatch for {}", request.output.display());
             }
         }
-        if request.allow_overwrite && request.output.exists() {
+        if (request.allow_overwrite || request.conditional_get) && request.output.exists() {
             fs::remove_file(&request.output)
                 .await
                 .context("removing existing destination before finalizing")?;
@@ -334,31 +357,40 @@ impl Downloader {
         })
     }
 
-    async fn probe(&self, source: &Url) -> Result<RemoteMetadata> {
+    async fn probe(&self, source: &Url, existing: Option<&Path>) -> Result<Option<RemoteMetadata>> {
         if matches!(source.scheme(), "ftp" | "ftps" | "sftp") {
-            return Ok(RemoteMetadata {
+            return Ok(Some(RemoteMetadata {
                 length: transport::content_length(source.clone()).await?,
                 // libcurl can perform FTP REST offsets; the transfer itself
                 // checks the returned byte count before touching the output.
                 ranges: true,
-            });
+            }));
         }
-        let response = request_with_session(
-            self.client.head(source.clone()),
-            source,
-            &self.cookies,
-            &self.netrc,
-        )?
-        .send()
-        .await
-        .context("probing source")?
-        .error_for_status()?;
+        let mut probe = self.client.head(source.clone());
+        if let Some(existing) = existing {
+            if let Ok(metadata) = fs::metadata(existing).await {
+                if let Ok(modified) = metadata.modified() {
+                    probe = probe.header(
+                        reqwest::header::IF_MODIFIED_SINCE,
+                        conditional_date(modified),
+                    );
+                }
+            }
+        }
+        let response = request_with_session(probe, source, &self.cookies, &self.netrc)?
+            .send()
+            .await
+            .context("probing source")?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        let response = response.error_for_status()?;
         let length = response.content_length().context("source did not provide Content-Length; streaming unknown-size files is not enabled yet")?;
         let ranges = response
             .headers()
             .get(reqwest::header::ACCEPT_RANGES)
             .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"bytes"));
-        Ok(RemoteMetadata { length, ranges })
+        Ok(Some(RemoteMetadata { length, ranges }))
     }
 }
 
@@ -713,6 +745,10 @@ fn validate_request(request: &DownloadRequest) -> Result<()> {
     Ok(())
 }
 
+fn conditional_date(modified: std::time::SystemTime) -> String {
+    httpdate::fmt_http_date(modified)
+}
+
 fn split_count(length: u64, requested: usize, min_split_size: u64) -> usize {
     let eligible_parts = (length / min_split_size).max(1).min(requested as u64) as usize;
     eligible_parts
@@ -823,6 +859,13 @@ async fn digest_file(path: &std::path::Path) -> Result<(u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_local_mtime_as_http_conditional_date() {
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let date = conditional_date(modified);
+        assert_eq!(httpdate::parse_http_date(&date).unwrap(), modified);
+    }
     #[test]
     fn rejects_unknown_transports() {
         let source = Url::parse("ftp://example.test/file").unwrap();
@@ -834,6 +877,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                conditional_get: false,
                 auto_file_renaming: false,
                 file_allocation: FileAllocation::Prealloc,
                 sha256: None,
@@ -849,6 +893,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                conditional_get: false,
                 auto_file_renaming: false,
                 file_allocation: FileAllocation::Prealloc,
                 sha256: None,
@@ -864,6 +909,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                conditional_get: false,
                 auto_file_renaming: false,
                 file_allocation: FileAllocation::Prealloc,
                 sha256: None,
@@ -884,6 +930,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 0,
                 allow_overwrite: false,
+                conditional_get: false,
                 auto_file_renaming: false,
                 file_allocation: FileAllocation::Prealloc,
                 sha256: None,
@@ -1155,6 +1202,7 @@ mod tests {
                 min_split_size: 1,
                 max_connections_per_server: 2,
                 allow_overwrite: false,
+                conditional_get: false,
                 auto_file_renaming: false,
                 file_allocation: FileAllocation::Prealloc,
                 sha256: None,
@@ -1164,6 +1212,58 @@ mod tests {
         server.await.unwrap();
         assert_eq!(result.bytes, 6);
         assert_eq!(fs::read(output).await.unwrap(), b"abcdef");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking, which the desktop sandbox forbids"]
+    async fn conditional_get_keeps_existing_file_when_server_returns_304() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let length = socket.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..length]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            assert!(request.contains("if-modified-since:"));
+            socket
+                .write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("existing.bin");
+        fs::write(&output, b"keep this local copy").await.unwrap();
+        let result = Downloader::new()
+            .download(DownloadRequest {
+                sources: vec![Url::parse(&format!("http://{address}/file")).unwrap()],
+                output: output.clone(),
+                splits: 1,
+                min_split_size: DEFAULT_MIN_SPLIT_SIZE,
+                max_connections_per_server: 1,
+                allow_overwrite: false,
+                conditional_get: true,
+                auto_file_renaming: false,
+                file_allocation: FileAllocation::Prealloc,
+                sha256: None,
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.bytes, 20);
+        assert_eq!(fs::read(output).await.unwrap(), b"keep this local copy");
     }
 
     #[tokio::test]
@@ -1214,6 +1314,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                conditional_get: false,
                 auto_file_renaming: false,
                 file_allocation: FileAllocation::Prealloc,
                 sha256: None,

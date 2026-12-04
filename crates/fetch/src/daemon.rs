@@ -483,6 +483,7 @@ async fn download_with_retry(
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 allow_overwrite: false,
+                conditional_get: false,
                 auto_file_renaming: false,
                 file_allocation: FileAllocation::Prealloc,
                 sha256: None,

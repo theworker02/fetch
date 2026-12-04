@@ -58,6 +58,9 @@ enum Command {
         /// Replace an existing completed destination and restart from scratch.
         #[arg(long = "allow-overwrite")]
         allow_overwrite: bool,
+        /// Reuse an existing file when the HTTP server reports it is unchanged.
+        #[arg(long = "conditional-get")]
+        conditional_get: bool,
         /// Select a numbered sibling filename when the destination already exists.
         #[arg(long = "auto-file-renaming")]
         auto_file_renaming: bool,
@@ -221,6 +224,7 @@ async fn main() -> Result<()> {
             min_split_size,
             max_connections_per_server,
             allow_overwrite,
+            conditional_get,
             auto_file_renaming,
             file_allocation,
             sha256,
@@ -292,6 +296,7 @@ async fn main() -> Result<()> {
                         min_split_size,
                         max_connections_per_server,
                         allow_overwrite,
+                        conditional_get,
                         auto_file_renaming,
                         file_allocation: file_allocation.into(),
                         sha256: sha256.clone(),
@@ -342,6 +347,7 @@ async fn main() -> Result<()> {
                 min_split_size,
                 max_connections_per_server,
                 allow_overwrite,
+                conditional_get: false,
                 auto_file_renaming,
                 file_allocation: file_allocation.into(),
                 sha256: entry.sha256.clone(),

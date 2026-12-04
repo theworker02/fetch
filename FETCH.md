@@ -78,6 +78,11 @@ transfer before replacing the completed file after verification.
 Alternatively, `--auto-file-renaming` preserves the completed target and
 chooses a free sibling such as `file.1.iso`, up to `file.9999.iso`.
 
+For HTTP(S), `--conditional-get` sends the existing destination's modification
+time in `If-Modified-Since`. If the server replies `304 Not Modified`, Fetch
+keeps the local file and reports its current byte count and SHA-256. Servers
+that ignore conditional requests fall back to a normal staged download.
+
 `--file-allocation prealloc` (the default) pre-sizes Fetch's staging file;
 `--file-allocation none` leaves sizing to writes. The platform-specific aria2
 `falloc` mode is intentionally rejected rather than approximated.
