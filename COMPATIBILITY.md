@@ -22,6 +22,7 @@ absent rather than silently ignored.
 | unknown-size HTTP responses | Supported subset | If HEAD omits `Content-Length` or is unsupported, Fetch streams the body sequentially; range splitting and resume require a known size |
 | `max-download-limit` | Supported subset | CLI HTTP(S) and HTTP-based Metalink jobs share one byte-rate scheduler across all range connections; FTP-family rate shaping is rejected explicitly |
 | HTTP range response validation | Supported subset | Fetch requires `206 Partial Content`, checks `Content-Range` against the requested interval and any reported total against the probed size, then checks received byte count |
+| HTTP mirror version consistency | Supported subset | Uses a strong ETag or Last-Modified value with `If-Range`; persisted range checkpoints are discarded when that validator changes |
 | `file-allocation` | Supported subset | CLI `none` avoids pre-sizing; `prealloc` calls `set_len`; OS-specific `falloc` is intentionally rejected |
 | RPC `token:` authentication | Supported | `FETCH_RPC_SECRET` or `--rpc-secret` |
 | `--input-file` job blocks | Partially supported | multi-URI mirror job lines plus indented relative `out=FILE`; other per-download options fail explicitly |

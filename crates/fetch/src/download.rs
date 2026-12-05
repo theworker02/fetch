@@ -87,6 +87,8 @@ struct ByteRange {
 struct ResumeState {
     length: u64,
     sources: Vec<String>,
+    #[serde(default)]
+    validator: Option<String>,
     completed: Vec<ByteRange>,
 }
 
@@ -251,7 +253,9 @@ impl Downloader {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         let resume = match metadata.length {
-            Some(length) if staging.exists() => load_resume(&resume_path, length, &sources).await?,
+            Some(length) if staging.exists() => {
+                load_resume(&resume_path, length, &sources, metadata.if_range.as_deref()).await?
+            }
             Some(_) | None => None,
         };
         let file = OpenOptions::new()
@@ -274,6 +278,7 @@ impl Downloader {
             let state = Arc::new(Mutex::new(resume.unwrap_or(ResumeState {
                 length,
                 sources,
+                validator: metadata.if_range.clone(),
                 completed: Vec::new(),
             })));
             let parts = split_count(length, request.splits, request.min_split_size);
@@ -310,6 +315,7 @@ impl Downloader {
                 let state = state.clone();
                 let resume_path = resume_path.clone();
                 let rate_limit = rate_limit.clone();
+                let if_range = metadata.if_range.clone();
                 work.spawn(async move {
                     copy_range(
                         client,
@@ -317,6 +323,7 @@ impl Downloader {
                         start,
                         end,
                         length,
+                        if_range,
                         file,
                         connection_limit,
                         cookies,
@@ -379,6 +386,7 @@ impl Downloader {
                 // libcurl can perform FTP REST offsets; the transfer itself
                 // checks the returned byte count before touching the output.
                 ranges: true,
+                if_range: None,
             }));
         }
         let mut probe = self.client.head(source.clone());
@@ -406,6 +414,7 @@ impl Downloader {
             return Ok(Some(RemoteMetadata {
                 length: None,
                 ranges: false,
+                if_range: None,
             }));
         }
         let response = response.error_for_status()?;
@@ -414,7 +423,12 @@ impl Downloader {
             .headers()
             .get(reqwest::header::ACCEPT_RANGES)
             .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"bytes"));
-        Ok(Some(RemoteMetadata { length, ranges }))
+        let if_range = select_if_range(response.headers());
+        Ok(Some(RemoteMetadata {
+            length,
+            ranges,
+            if_range,
+        }))
     }
 }
 
@@ -716,12 +730,18 @@ fn bypasses_proxy(url: &Url, rules: &[String]) -> bool {
     })
 }
 
-async fn load_resume(path: &Path, length: u64, sources: &[String]) -> Result<Option<ResumeState>> {
+async fn load_resume(
+    path: &Path,
+    length: u64,
+    sources: &[String],
+    validator: Option<&str>,
+) -> Result<Option<ResumeState>> {
     let Ok(encoded) = fs::read(path).await else {
         return Ok(None);
     };
     let state: ResumeState = serde_json::from_slice(&encoded).context("parsing resume metadata")?;
-    if state.length != length || state.sources != sources {
+    if state.length != length || state.sources != sources || state.validator.as_deref() != validator
+    {
         return Ok(None);
     }
     Ok(Some(state))
@@ -748,6 +768,7 @@ async fn record_completed(
 struct RemoteMetadata {
     length: Option<u64>,
     ranges: bool,
+    if_range: Option<String>,
 }
 
 fn validate_request(request: &DownloadRequest) -> Result<()> {
@@ -780,6 +801,20 @@ fn conditional_date(modified: std::time::SystemTime) -> String {
     httpdate::fmt_http_date(modified)
 }
 
+fn select_if_range(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    if let Some(value) = headers
+        .get(reqwest::header::ETAG)
+        .and_then(|etag| etag.to_str().ok())
+        && !value.trim_start().starts_with("W/")
+    {
+        return Some(value.to_owned());
+    }
+    headers
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
 fn split_count(length: u64, requested: usize, min_split_size: u64) -> usize {
     let eligible_parts = (length / min_split_size).max(1).min(requested as u64) as usize;
     eligible_parts
@@ -802,6 +837,7 @@ async fn copy_range(
     start: u64,
     end: u64,
     total_length: u64,
+    if_range: Option<String>,
     file: Arc<Mutex<File>>,
     connection_limit: Arc<tokio::sync::Semaphore>,
     cookies: Arc<Vec<StoredCookie>>,
@@ -830,11 +866,13 @@ async fn copy_range(
         output.write_all(&body).await?;
         return Ok(());
     }
-    let response = request_with_session(client.get(source.clone()), &source, &cookies, &netrc)?
-        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-        .send()
-        .await?
-        .error_for_status()?;
+    let mut range_request =
+        request_with_session(client.get(source.clone()), &source, &cookies, &netrc)?
+            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
+    if let Some(validator) = if_range {
+        range_request = range_request.header(reqwest::header::IF_RANGE, validator);
+    }
+    let response = range_request.send().await?.error_for_status()?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         bail!("source ignored byte range request");
     }
@@ -1026,6 +1064,22 @@ mod tests {
         assert!(parse_content_range("items 0-5/6").is_err());
         assert!(parse_content_range("bytes 5-4/6").is_err());
         assert!(parse_content_range("bytes 0-6/6").is_err());
+    }
+
+    #[test]
+    fn prefers_strong_etags_for_if_range() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::ETAG, "W/\"weak\"".parse().unwrap());
+        headers.insert(
+            reqwest::header::LAST_MODIFIED,
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(
+            select_if_range(&headers).as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+        headers.insert(reqwest::header::ETAG, "\"strong\"".parse().unwrap());
+        assert_eq!(select_if_range(&headers).as_deref(), Some("\"strong\""));
     }
     #[test]
     fn rejects_unknown_transports() {
@@ -1241,15 +1295,27 @@ mod tests {
         let state = Arc::new(Mutex::new(ResumeState {
             length: 16,
             sources: vec!["https://example.test/file".into()],
+            validator: Some("\"v1\"".into()),
             completed: Vec::new(),
         }));
         record_completed(state, path.clone(), ByteRange { start: 0, end: 7 })
             .await
             .unwrap();
-        let restored = load_resume(&path, 16, &["https://example.test/file".into()])
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(
+            load_resume(&path, 16, &["https://example.test/file".into()], None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let restored = load_resume(
+            &path,
+            16,
+            &["https://example.test/file".into()],
+            Some("\"v1\""),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(restored.completed, vec![ByteRange { start: 0, end: 7 }]);
     }
 
@@ -1356,9 +1422,14 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..length]);
                 let body = b"abcdef";
                 if request.starts_with("HEAD ") {
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").await.unwrap();
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"version-1\"\r\nConnection: close\r\n\r\n").await.unwrap();
                     continue;
                 }
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("if-range: \"version-1\"")
+                );
                 let range = request
                     .lines()
                     .find_map(|line| {

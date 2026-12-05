@@ -19,6 +19,8 @@ The Rust workspace is in `crates/fetch`. It currently provides:
   `--https-proxy`, and `--no-proxy`, plus repeatable `--header` and
   `--user-agent` controls;
 - persisted completed-range checkpoints for compatible resumed transfers;
+- validated HTTP `Content-Range` responses plus `If-Range` validators, so
+  resumable ranges do not reuse completed chunks after the remote version changes;
 - FTP, FTPS, and password-authenticated SFTP downloads through libcurl, with
   certificate validation retained for FTPS;
 - atomic `.part` staging and full-file SHA-256 validation;
