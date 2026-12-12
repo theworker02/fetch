@@ -64,6 +64,9 @@ enum Command {
         /// Reuse an existing file when the HTTP server reports it is unchanged.
         #[arg(long = "conditional-get")]
         conditional_get: bool,
+        /// Apply the server's Last-Modified timestamp to the completed file.
+        #[arg(short = 'R', long = "remote-time")]
+        remote_time: bool,
         /// Select a numbered sibling filename when the destination already exists.
         #[arg(long = "auto-file-renaming")]
         auto_file_renaming: bool,
@@ -130,6 +133,9 @@ enum Command {
         /// HTTP(S) bandwidth cap per Metalink download in bytes/sec; 0 means unlimited.
         #[arg(long = "max-download-limit", default_value = "0", value_parser = parse_rate)]
         max_download_limit: u64,
+        /// Apply the server's Last-Modified timestamp to the completed Metalink file.
+        #[arg(short = 'R', long = "remote-time")]
+        remote_time: bool,
         /// Replace an existing completed destination and restart from scratch.
         #[arg(long = "allow-overwrite")]
         allow_overwrite: bool,
@@ -242,6 +248,7 @@ async fn main() -> Result<()> {
             max_download_limit,
             allow_overwrite,
             conditional_get,
+            remote_time,
             auto_file_renaming,
             file_allocation,
             sha256,
@@ -313,6 +320,7 @@ async fn main() -> Result<()> {
                         min_split_size,
                         max_connections_per_server,
                         max_download_limit: (max_download_limit > 0).then_some(max_download_limit),
+                        remote_time,
                         allow_overwrite,
                         conditional_get,
                         auto_file_renaming,
@@ -336,6 +344,7 @@ async fn main() -> Result<()> {
             max_connections_per_server,
             max_download_limit,
             allow_overwrite,
+            remote_time,
             auto_file_renaming,
             file_allocation,
             http_user,
@@ -366,6 +375,7 @@ async fn main() -> Result<()> {
                 min_split_size,
                 max_connections_per_server,
                 max_download_limit: (max_download_limit > 0).then_some(max_download_limit),
+                remote_time,
                 allow_overwrite,
                 conditional_get: false,
                 auto_file_renaming,

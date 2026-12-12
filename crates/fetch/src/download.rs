@@ -59,6 +59,8 @@ pub struct DownloadRequest {
     pub max_connections_per_server: usize,
     /// Aggregate maximum transfer rate for this download, in bytes per second.
     pub max_download_limit: Option<u64>,
+    /// Apply an HTTP(S) `Last-Modified` timestamp to the completed destination.
+    pub remote_time: bool,
     /// Replace an existing completed destination and discard stale partial state.
     pub allow_overwrite: bool,
     /// Use If-Modified-Since when the destination already exists and keep it on 304.
@@ -372,6 +374,11 @@ impl Downloader {
         if resume_path.exists() {
             fs::remove_file(&resume_path).await?;
         }
+        if request.remote_time {
+            if let Some(modified) = metadata.last_modified {
+                apply_remote_time(&request.output, modified)?;
+            }
+        }
         Ok(DownloadResult {
             path: request.output,
             bytes,
@@ -387,6 +394,7 @@ impl Downloader {
                 // checks the returned byte count before touching the output.
                 ranges: true,
                 if_range: None,
+                last_modified: None,
             }));
         }
         let mut probe = self.client.head(source.clone());
@@ -415,6 +423,7 @@ impl Downloader {
                 length: None,
                 ranges: false,
                 if_range: None,
+                last_modified: None,
             }));
         }
         let response = response.error_for_status()?;
@@ -424,10 +433,16 @@ impl Downloader {
             .get(reqwest::header::ACCEPT_RANGES)
             .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"bytes"));
         let if_range = select_if_range(response.headers());
+        let last_modified = response
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| httpdate::parse_http_date(value).ok());
         Ok(Some(RemoteMetadata {
             length,
             ranges,
             if_range,
+            last_modified,
         }))
     }
 }
@@ -769,6 +784,7 @@ struct RemoteMetadata {
     length: Option<u64>,
     ranges: bool,
     if_range: Option<String>,
+    last_modified: Option<std::time::SystemTime>,
 }
 
 fn validate_request(request: &DownloadRequest) -> Result<()> {
@@ -780,6 +796,14 @@ fn validate_request(request: &DownloadRequest) -> Result<()> {
     }
     if request.max_download_limit == Some(0) {
         bail!("max download limit must be greater than zero when specified");
+    }
+    if request.remote_time
+        && request
+            .sources
+            .iter()
+            .any(|source| !matches!(source.scheme(), "http" | "https"))
+    {
+        bail!("--remote-time currently supports HTTP(S) sources only");
     }
     for source in &request.sources {
         match source.scheme() {
@@ -1031,6 +1055,15 @@ async fn digest_file(path: &std::path::Path) -> Result<(u64, String)> {
     Ok((size, hex::encode(hasher.finalize())))
 }
 
+fn apply_remote_time(path: &Path, modified: std::time::SystemTime) -> Result<()> {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening {} to apply its remote timestamp", path.display()))?
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .with_context(|| format!("applying remote timestamp to {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,6 +1114,19 @@ mod tests {
         headers.insert(reqwest::header::ETAG, "\"strong\"".parse().unwrap());
         assert_eq!(select_if_range(&headers).as_deref(), Some("\"strong\""));
     }
+
+    #[test]
+    fn applies_server_timestamp_to_local_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("download.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        apply_remote_time(&path, modified).unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
     #[test]
     fn rejects_unknown_transports() {
         let source = Url::parse("ftp://example.test/file").unwrap();
@@ -1092,6 +1138,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 max_download_limit: None,
+                remote_time: false,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -1109,6 +1156,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 max_download_limit: None,
+                remote_time: false,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -1126,6 +1174,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 max_download_limit: None,
+                remote_time: false,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -1148,6 +1197,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 0,
                 max_download_limit: None,
+                remote_time: false,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -1167,12 +1217,16 @@ mod tests {
             min_split_size: DEFAULT_MIN_SPLIT_SIZE,
             max_connections_per_server: 1,
             max_download_limit: Some(1024),
+            remote_time: false,
             allow_overwrite: false,
             conditional_get: false,
             auto_file_renaming: false,
             file_allocation: FileAllocation::Prealloc,
             sha256: None,
         };
+        assert!(validate_request(&request).is_err());
+        request.remote_time = true;
+        request.max_download_limit = None;
         assert!(validate_request(&request).is_err());
         request.sources = vec![Url::parse("https://example.test/file").unwrap()];
         assert!(validate_request(&request).is_ok());
@@ -1422,7 +1476,7 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..length]);
                 let body = b"abcdef";
                 if request.starts_with("HEAD ") {
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"version-1\"\r\nConnection: close\r\n\r\n").await.unwrap();
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"version-1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n").await.unwrap();
                     continue;
                 }
                 assert!(
@@ -1460,6 +1514,7 @@ mod tests {
                 min_split_size: 1,
                 max_connections_per_server: 2,
                 max_download_limit: None,
+                remote_time: true,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -1470,7 +1525,11 @@ mod tests {
             .unwrap();
         server.await.unwrap();
         assert_eq!(result.bytes, 6);
-        assert_eq!(fs::read(output).await.unwrap(), b"abcdef");
+        assert_eq!(fs::read(&output).await.unwrap(), b"abcdef");
+        assert_eq!(
+            std::fs::metadata(output).unwrap().modified().unwrap(),
+            httpdate::parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT").unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1513,6 +1572,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 max_download_limit: None,
+                remote_time: false,
                 allow_overwrite: false,
                 conditional_get: true,
                 auto_file_renaming: false,
@@ -1574,6 +1634,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 4,
                 max_download_limit: None,
+                remote_time: false,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,
@@ -1635,6 +1696,7 @@ mod tests {
                 min_split_size: DEFAULT_MIN_SPLIT_SIZE,
                 max_connections_per_server: 1,
                 max_download_limit: None,
+                remote_time: false,
                 allow_overwrite: false,
                 conditional_get: false,
                 auto_file_renaming: false,

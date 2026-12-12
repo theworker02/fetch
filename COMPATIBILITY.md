@@ -19,6 +19,7 @@ absent rather than silently ignored.
 | `allow-overwrite` | Supported | CLI replacement of an existing completed target; stale partial/resume state is discarded explicitly |
 | `auto-file-renaming` | Supported | CLI chooses `name.N.ext` sibling paths (1–9999) when a completed destination exists |
 | `conditional-get` | Supported subset | CLI `get` sends the existing file's modification time as `If-Modified-Since`; a server `304 Not Modified` keeps the local file and still checks an optional SHA-256 |
+| `remote-time` (`-R`) | Supported subset | CLI HTTP(S) and HTTP-based Metalink downloads apply a valid HEAD `Last-Modified` value to the finalized file; FTP-family timestamp handling remains unimplemented |
 | unknown-size HTTP responses | Supported subset | If HEAD omits `Content-Length` or is unsupported, Fetch streams the body sequentially; range splitting and resume require a known size |
 | `max-download-limit` | Supported subset | CLI HTTP(S) and HTTP-based Metalink jobs share one byte-rate scheduler across all range connections; FTP-family rate shaping is rejected explicitly |
 | HTTP range response validation | Supported subset | Fetch requires `206 Partial Content`, checks `Content-Range` against the requested interval and any reported total against the probed size, then checks received byte count |
@@ -29,7 +30,8 @@ absent rather than silently ignored.
 | `load-cookies` | Supported | explicit Netscape-format cookie file loading for CLI HTTP(S) and Metalink transfers |
 | `http-user`, `http-passwd` | Supported | explicit CLI HTTP Basic auth; password may use `FETCH_HTTP_PASSWD` and is never persisted |
 | `netrc-path` | Supported subset | explicit CLI `.netrc` with `machine`/`default`, `login`, and `password` for HTTP(S); unsupported grammar fails |
-| bandwidth, connection-per-server, file allocation | Planned | no compatibility shim |
+| `max-overall-download-limit`, upload-rate limits | Planned | no cross-download aggregate or upload shaper |
+| `file-allocation=falloc` | Planned | `none` and `prealloc` are supported; OS-specific fallocate behavior is not |
 | certificate/key and RPC TLS options | Planned | loopback daemon; use TLS proxy |
 | FTP/SFTP proxy and SSH key options | Planned | URL credentials only today |
 | BitTorrent and Metalink option families | Planned | engine adapters are not full option surfaces |

@@ -88,6 +88,10 @@ time in `If-Modified-Since`. If the server replies `304 Not Modified`, Fetch
 keeps the local file and reports its current byte count and SHA-256. Servers
 that ignore conditional requests fall back to a normal staged download.
 
+`--remote-time` applies a valid HTTP(S) `Last-Modified` timestamp from the
+server's HEAD response to the completed file. FTP-family remote timestamps are
+not implemented yet.
+
 `--file-allocation prealloc` (the default) pre-sizes Fetch's staging file;
 `--file-allocation none` leaves sizing to writes. The platform-specific aria2
 `falloc` mode is intentionally rejected rather than approximated.
