@@ -8,7 +8,7 @@ absent rather than silently ignored.
 | aria2-style option / surface | Status | Fetch equivalent or note |
 | --- | --- | --- |
 | `max-concurrent-downloads` | Supported | `fetch.conf`; bounds daemon jobs |
-| `max-tries`, `retry-wait` | Supported | `fetch.conf`; daemon HTTP-family retry policy |
+| `max-tries`, `retry-wait` | Supported | CLI `get` and `metalink` flags override `fetch.conf`; retries reuse resumable staging; daemon retains its own HTTP-family retry policy |
 | `continue` | Supported | controls restart requeueing of safely restorable jobs |
 | `all-proxy`, `http-proxy`, `https-proxy`, `no-proxy` | Supported | CLI and `fetch.conf` HTTP(S) controls; no ambient proxy inheritance |
 | `header`, `user-agent` | Supported | CLI and `fetch.conf` HTTP(S) controls; repeated config `header` values are supported |

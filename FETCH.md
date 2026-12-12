@@ -63,9 +63,10 @@ subset before starting a command. The supported keys are
 `http-proxy`, `https-proxy`, and comma-separated `no-proxy`. Unknown
 aria2 options fail explicitly rather than being silently ignored. At present,
 `max-concurrent-downloads` controls the daemon's bounded active-job queue.
-`max-tries` and `retry-wait` now govern retry attempts for daemon HTTP-family
-jobs. Removing an active or waiting daemon job aborts its in-process task and
-marks it removed.
+`max-tries` and `retry-wait` govern retries for CLI `get`, `metalink`, and
+daemon HTTP-family jobs. CLI flags override `fetch.conf`; retry attempts reuse
+valid staged range checkpoints where possible. Removing an active or waiting
+daemon job aborts its in-process task and marks it removed.
 
 CLI proxy values override the matching `fetch.conf` proxy value, while CLI
 `--no-proxy` entries add to the configured bypass list. Proxy URLs can include

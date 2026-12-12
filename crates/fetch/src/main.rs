@@ -58,6 +58,12 @@ enum Command {
         /// HTTP(S) bandwidth cap per download in bytes/sec; 0 means unlimited (K/M/G suffixes).
         #[arg(long = "max-download-limit", default_value = "0", value_parser = parse_rate)]
         max_download_limit: u64,
+        /// Maximum transfer attempts (aria2: --max-tries); overrides fetch.conf.
+        #[arg(long = "max-tries", value_parser = parse_positive_usize)]
+        max_tries: Option<usize>,
+        /// Seconds to wait between failed transfer attempts; overrides fetch.conf.
+        #[arg(long = "retry-wait")]
+        retry_wait: Option<u64>,
         /// Replace an existing completed destination and restart from scratch.
         #[arg(long = "allow-overwrite")]
         allow_overwrite: bool,
@@ -133,6 +139,12 @@ enum Command {
         /// HTTP(S) bandwidth cap per Metalink download in bytes/sec; 0 means unlimited.
         #[arg(long = "max-download-limit", default_value = "0", value_parser = parse_rate)]
         max_download_limit: u64,
+        /// Maximum transfer attempts (aria2: --max-tries); overrides fetch.conf.
+        #[arg(long = "max-tries", value_parser = parse_positive_usize)]
+        max_tries: Option<usize>,
+        /// Seconds to wait between failed transfer attempts; overrides fetch.conf.
+        #[arg(long = "retry-wait")]
+        retry_wait: Option<u64>,
         /// Apply the server's Last-Modified timestamp to the completed Metalink file.
         #[arg(short = 'R', long = "remote-time")]
         remote_time: bool,
@@ -214,9 +226,45 @@ fn parse_rate(input: &str) -> Result<u64, String> {
     }
 }
 
+fn parse_positive_usize(input: &str) -> Result<usize, String> {
+    let value = input
+        .parse::<usize>()
+        .map_err(|_| "value must be a positive integer".to_owned())?;
+    if value == 0 {
+        Err("value must be greater than zero".to_owned())
+    } else {
+        Ok(value)
+    }
+}
+
+async fn download_with_retry(
+    downloader: &Downloader,
+    request: DownloadRequest,
+    max_tries: usize,
+    retry_wait_seconds: u64,
+) -> Result<fetch::download::DownloadResult> {
+    if max_tries == 0 {
+        anyhow::bail!("max tries must be greater than zero");
+    }
+    let mut last_error = None;
+    for attempt in 1..=max_tries {
+        match downloader.clone().download(request.clone()).await {
+            Ok(result) => return Ok(result),
+            Err(error) => last_error = Some(error),
+        }
+        if attempt < max_tries {
+            if retry_wait_seconds > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(retry_wait_seconds)).await;
+            }
+            eprintln!("download attempt {attempt}/{max_tries} failed; retrying");
+        }
+    }
+    Err(last_error.expect("max_tries is validated positive"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_rate, parse_size};
+    use super::*;
 
     #[test]
     fn parses_binary_size_suffixes() {
@@ -227,6 +275,74 @@ mod tests {
         assert!(parse_size("1T").is_err());
         assert_eq!(parse_rate("0"), Ok(0));
         assert_eq!(parse_rate("256K"), Ok(256 * 1024));
+        assert_eq!(parse_positive_usize("5"), Ok(5));
+        assert!(parse_positive_usize("0").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking, which the desktop sandbox forbids"]
+    async fn retries_a_transient_http_failure() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 1024];
+                let _length = socket.read(&mut request).await.unwrap();
+                if attempt == 0 {
+                    socket
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else if request.starts_with(b"HEAD ") {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok!",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("retried.bin");
+        let result = download_with_retry(
+            &Downloader::new(),
+            DownloadRequest {
+                sources: vec![Url::parse(&format!("http://{address}/file")).unwrap()],
+                output: output.clone(),
+                splits: 1,
+                min_split_size: fetch::download::DEFAULT_MIN_SPLIT_SIZE,
+                max_connections_per_server: 1,
+                max_download_limit: None,
+                remote_time: false,
+                allow_overwrite: false,
+                conditional_get: false,
+                auto_file_renaming: false,
+                file_allocation: FileAllocation::None,
+                sha256: None,
+            },
+            2,
+            0,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.bytes, 3);
+        assert_eq!(tokio::fs::read(output).await.unwrap(), b"ok!");
     }
 }
 
@@ -246,6 +362,8 @@ async fn main() -> Result<()> {
             min_split_size,
             max_connections_per_server,
             max_download_limit,
+            max_tries,
+            retry_wait,
             allow_overwrite,
             conditional_get,
             remote_time,
@@ -309,11 +427,13 @@ async fn main() -> Result<()> {
                 timeout_seconds: timeout.or(config.timeout_seconds),
             };
             let downloader = Downloader::with_network(network)?;
+            let max_tries = max_tries.unwrap_or(config.max_tries);
+            let retry_wait = retry_wait.unwrap_or(config.retry_wait_seconds);
             for job in jobs {
                 let output = job.output.expect("validated above");
-                let result = downloader
-                    .clone()
-                    .download(DownloadRequest {
+                let result = Box::pin(download_with_retry(
+                    &downloader,
+                    DownloadRequest {
                         sources: job.sources,
                         output,
                         splits,
@@ -326,8 +446,11 @@ async fn main() -> Result<()> {
                         auto_file_renaming,
                         file_allocation: file_allocation.into(),
                         sha256: sha256.clone(),
-                    })
-                    .await?;
+                    },
+                    max_tries,
+                    retry_wait,
+                ))
+                .await?;
                 println!(
                     "completed {} ({} bytes, sha256={})",
                     result.path.display(),
@@ -343,6 +466,8 @@ async fn main() -> Result<()> {
             min_split_size,
             max_connections_per_server,
             max_download_limit,
+            max_tries,
+            retry_wait,
             allow_overwrite,
             remote_time,
             auto_file_renaming,
@@ -353,7 +478,7 @@ async fn main() -> Result<()> {
             netrc_path,
         } => {
             let entry = metalink::read(&manifest).await?;
-            let result = Downloader::with_network(NetworkOptions {
+            let downloader = Downloader::with_network(NetworkOptions {
                 all_proxy: config.all_proxy.clone(),
                 http_proxy: config.http_proxy.clone(),
                 https_proxy: config.https_proxy.clone(),
@@ -367,21 +492,26 @@ async fn main() -> Result<()> {
                 connect_timeout_seconds: config.connect_timeout_seconds,
                 timeout_seconds: config.timeout_seconds,
                 ..Default::default()
-            })?
-            .download(DownloadRequest {
-                sources: entry.sources.clone(),
-                output,
-                splits,
-                min_split_size,
-                max_connections_per_server,
-                max_download_limit: (max_download_limit > 0).then_some(max_download_limit),
-                remote_time,
-                allow_overwrite,
-                conditional_get: false,
-                auto_file_renaming,
-                file_allocation: file_allocation.into(),
-                sha256: entry.sha256.clone(),
-            })
+            })?;
+            let result = Box::pin(download_with_retry(
+                &downloader,
+                DownloadRequest {
+                    sources: entry.sources.clone(),
+                    output,
+                    splits,
+                    min_split_size,
+                    max_connections_per_server,
+                    max_download_limit: (max_download_limit > 0).then_some(max_download_limit),
+                    remote_time,
+                    allow_overwrite,
+                    conditional_get: false,
+                    auto_file_renaming,
+                    file_allocation: file_allocation.into(),
+                    sha256: entry.sha256.clone(),
+                },
+                max_tries.unwrap_or(config.max_tries),
+                retry_wait.unwrap_or(config.retry_wait_seconds),
+            ))
             .await?;
             metalink::verify_pieces(&result.path, &entry).await?;
             println!(
